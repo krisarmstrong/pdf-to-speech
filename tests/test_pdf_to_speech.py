@@ -3,6 +3,7 @@
 Tests for PdfToSpeech.
 """
 
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import call, patch
@@ -94,7 +95,13 @@ def run_cli(monkeypatch, tmp_path):
 
     def run(source, output, *options):
         monkeypatch.setattr(sys, "argv", ["pdf_to_speech.py", str(source), str(output), *options])
-        return main()
+        # pytest's handlers would otherwise make logging.basicConfig a no-op.
+        with patch("logging.root", logging.RootLogger(logging.WARNING)) as root:
+            try:
+                return main()
+            finally:
+                for handler in root.handlers:
+                    handler.close()
 
     return run
 
@@ -102,7 +109,9 @@ def run_cli(monkeypatch, tmp_path):
 def test_default_engine_receives_clean_text(text_pdf, engines, run_cli, tmp_path) -> None:
     google, local = engines
     assert run_cli(text_pdf, "out.MP3", "--verbose", "--logfile", "custom.log") == 0
-    assert (tmp_path / "custom.log").is_file()
+    log = (tmp_path / "custom.log").read_text()
+    assert "DEBUG - Extracted text length: 22 characters" in log
+    assert "MP3 file written: out.MP3" in log
     google.assert_called_once_with("First line Second line", lang="en")
     google.return_value.save.assert_called_once_with("out.MP3")
     local.assert_not_called()
@@ -135,10 +144,10 @@ def test_unreadable_pdf_reports_the_input_path(caplog) -> None:
     assert "Cannot read input file private.pdf" in caplog.text
 
 
-def test_invalid_output_skips_speech(text_pdf, engines, run_cli, caplog) -> None:
+def test_invalid_output_skips_speech(text_pdf, engines, run_cli, capsys) -> None:
     google, local = engines
     assert run_cli(text_pdf, "out.wav") == 1
-    assert "Output file must have .mp3 extension" in caplog.text
+    assert "Output file must have .mp3 extension" in capsys.readouterr().err
     google.assert_not_called()
     local.assert_not_called()
 
@@ -146,13 +155,13 @@ def test_invalid_output_skips_speech(text_pdf, engines, run_cli, caplog) -> None
 @pytest.mark.parametrize(
     ("missing", "message"), [(False, "No text extracted from PDF"), (True, "Input file not found")]
 )
-def test_unusable_input_skips_speech(pdf_file, engines, run_cli, caplog, missing, message) -> None:
+def test_unusable_input_skips_speech(pdf_file, engines, run_cli, capsys, missing, message) -> None:
     source, output = pdf_file
     if missing:
         source = source.with_name("missing.pdf")
     google, local = engines
     assert run_cli(source, output) == 1
-    assert message in caplog.text
+    assert message in capsys.readouterr().err
     google.assert_not_called()
     local.assert_not_called()
     assert not output.exists()
@@ -161,7 +170,7 @@ def test_unusable_input_skips_speech(pdf_file, engines, run_cli, caplog, missing
 @pytest.mark.parametrize("engine", ["gtts", "pyttsx3"])
 @pytest.mark.parametrize("error_type", [PermissionError, RuntimeError])
 def test_conversion_errors_reach_the_cli(
-    text_pdf, engines, run_cli, caplog, engine, error_type
+    text_pdf, engines, run_cli, capsys, engine, error_type
 ) -> None:
     google, local = engines
     error = error_type("test failure")
@@ -170,8 +179,9 @@ def test_conversion_errors_reach_the_cli(
     else:
         local.return_value.runAndWait.side_effect = error
     assert run_cli(text_pdf, "out.mp3", "--engine", engine) == 1
+    stderr = capsys.readouterr().err
     if error_type is PermissionError:
-        assert "Cannot write to output file out.mp3: test failure" in caplog.messages
+        assert "Cannot write to output file out.mp3: test failure" in stderr
     else:
         name = "gTTS" if engine == "gtts" else "pyttsx3"
-        assert f"{name} conversion failed: test failure" in caplog.messages
+        assert f"{name} conversion failed: test failure" in stderr
